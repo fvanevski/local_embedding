@@ -4,17 +4,22 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer, CrossEncoder
 from typing import List, Dict, Any
+from logging.config import dictConfig
+from log_config import LOGGING_CONFIG
 import logging
 
 # Set up logging
+# Apply the logging configuration
+dictConfig(LOGGING_CONFIG)
+
+# Create a logger
 logger = logging.getLogger("local_embedding_service")
-logger.setLevel(logging.INFO)
 
 # -----------------------------------------------------------------------------
 # 1. Choose lightweight models for embedding and reranking
 # -----------------------------------------------------------------------------
 EMBEDDING_MODEL = "BAAI/bge-large-en-v1.5"
-RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
+RERANKER_MODEL = "mixedbread-ai/mxbai-rerank-xsmall-v1"
 
 
 # --- Load Models ---
@@ -28,7 +33,7 @@ except Exception as e:
     embedding_model = None
 try:
     logger.info("Loading reranker model...")
-    reranker_model = CrossEncoder(RERANKER_MODEL, device='cpu', max_length=512)
+    reranker_model = CrossEncoder(RERANKER_MODEL, device='cuda', max_length=512)
     logger.info(f"Reranker model '{RERANKER_MODEL}' loaded successfully.")
 except Exception as e:
     logger.error(f"Error loading reranker model: {e}")
