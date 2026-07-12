@@ -28,6 +28,7 @@ Useful env vars:
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 from functools import partial
@@ -331,7 +332,7 @@ class OpenAIEmbeddingRequest(BaseModel):
 
 class EmbeddingData(BaseModel):
     object: str = "embedding"
-    embedding: List[float]
+    embedding: Union[List[float], str]
     index: int
 
 
@@ -413,10 +414,12 @@ async def responses(request: Request):
 async def create_embeddings(request: OpenAIEmbeddingRequest):
     if embedding_backend is None:
         raise HTTPException(status_code=503, detail="ONNX embedding model is not available")
-    if request.encoding_format not in (None, "float"):
+    
+    encoding_format = request.encoding_format or "float"
+    if encoding_format not in ("float", "base64"):
         raise HTTPException(
             status_code=400,
-            detail="Only encoding_format='float' is supported by this local server",
+            detail="Only encoding_format='float' or 'base64' is supported by this local server",
         )
 
     inputs = [request.input] if isinstance(request.input, str) else request.input
@@ -436,10 +439,20 @@ async def create_embeddings(request: OpenAIEmbeddingRequest):
         logger.exception("Embedding generation failed")
         raise HTTPException(status_code=500, detail=f"Embedding generation failed: {exc}") from exc
 
-    data = [
-        EmbeddingData(index=i, embedding=vectors[i].astype(float).tolist())
-        for i in range(vectors.shape[0])
-    ]
+    if encoding_format == "base64":
+        data = [
+            EmbeddingData(
+                index=i,
+                embedding=base64.b64encode(vectors[i].astype(np.float32).tobytes()).decode("utf-8"),
+            )
+            for i in range(vectors.shape[0])
+        ]
+    else:
+        data = [
+            EmbeddingData(index=i, embedding=vectors[i].astype(float).tolist())
+            for i in range(vectors.shape[0])
+        ]
+
     return OpenAIEmbeddingResponse(
         data=data,
         model=request.model or EMBEDDING_MODEL_NAME,

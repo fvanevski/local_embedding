@@ -46,3 +46,39 @@ if __name__ == "__main__":
             print("List models test PASSED")
         else:
             print("List models test FAILED")
+
+    # 3. Test Embeddings (float)
+    print("\nTesting /v1/embeddings (float)...")
+    res = client.post("/v1/embeddings", json={"input": "Hello world", "encoding_format": "float"})
+    print(f"Status: {res.status_code}")
+    if res.status_code == 200:
+        data = res.json()
+        embedding = data["data"][0]["embedding"]
+        print(f"Dimensions: {len(embedding)}")
+        print(f"First 3 values: {embedding[:3]}")
+        print("Embeddings (float) test PASSED")
+    else:
+        print(f"Content: {res.content}")
+        print("Embeddings (float) test FAILED")
+
+    # 4. Test Embeddings (base64)
+    print("\nTesting /v1/embeddings (base64)...")
+    res = client.post("/v1/embeddings", json={"input": "Hello world", "encoding_format": "base64"})
+    print(f"Status: {res.status_code}")
+    if res.status_code == 200:
+        data = res.json()
+        embedding_b64 = data["data"][0]["embedding"]
+        print(f"Base64 prefix: {embedding_b64[:30]}...")
+        import base64
+        import numpy as np
+        decoded_bytes = base64.b64decode(embedding_b64)
+        decoded_floats = np.frombuffer(decoded_bytes, dtype=np.float32)
+        print(f"Decoded Dimensions: {len(decoded_floats)}")
+        print(f"Decoded First 3 values: {decoded_floats[:3]}")
+        if len(decoded_floats) > 0:
+            print("Embeddings (base64) test PASSED")
+        else:
+            print("Embeddings (base64) test FAILED")
+    else:
+        print(f"Content: {res.content}")
+        print("Embeddings (base64) test FAILED")
