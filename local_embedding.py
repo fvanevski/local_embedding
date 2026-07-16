@@ -5,8 +5,9 @@ Architecture
 ------------
 - ``/v1/embeddings`` proxies to a CUDA-enabled ``llama-server`` listening on
   ``127.0.0.1:8005`` and serving Qwen3-Embedding-0.6B Q8_0.
-- ``/v1/rerank`` and ``/v2/rerank`` use a local SentenceTransformers
-  ``CrossEncoder`` on CPU.
+- ``/v1/rerank`` and ``/v2/rerank`` proxy to a second CUDA-enabled
+  ``llama-server`` listening on ``127.0.0.1:8003`` and serving
+  Qwen3-Reranker-0.6B Q6_K with rank pooling.
 - ``/v1/chat/completions``, ``/v1/completions``, and ``/v1/responses`` proxy to
   the configured remote/OpenAI-compatible generation server.
 - This FastAPI service listens on port 8004 by default.
@@ -15,11 +16,11 @@ Required packages
 -----------------
     pip install fastapi uvicorn httpx python-dotenv numpy
 
-For local CPU reranking:
-    pip install sentence-transformers
+The embedding and reranker models are not loaded by Python. They must already
+be served by separate llama-server processes:
 
-The embedding model is not loaded by Python. It must already be served by a
-separate llama-server process, for example at http://127.0.0.1:8005.
+- Embedding: http://127.0.0.1:8005
+- Reranker:  http://127.0.0.1:8003
 
 Important environment variables
 -------------------------------
@@ -39,13 +40,16 @@ Important environment variables
     LLAMA_SERVER_API_KEY=
     LLAMA_SERVER_TIMEOUT_SECONDS=120
 
-    LOAD_RERANKER=true
-    RERANKER_MODEL_ID=mixedbread-ai/mxbai-rerank-xsmall-v1
+    RERANKER_ENABLED=true
+    RERANKER_MODEL_ID=mradermacher/Qwen3-Reranker-0.6B-GGUF
     RERANKER_MODEL_NAME=rerank
-    RERANKER_DEVICE=cpu
-    RERANKER_MAX_LENGTH=512
-    RERANKER_BATCH_SIZE=16
-    RERANKER_MAX_CONCURRENCY=1
+    RERANKER_SERVER_BASE_URL=http://127.0.0.1:8003
+    RERANKER_SERVER_RERANK_PATH=/v1/rerank
+    RERANKER_SERVER_HEALTH_PATH=/health
+    RERANKER_SERVER_MODEL_NAME=rerank
+    RERANKER_SERVER_API_KEY=
+    RERANKER_SERVER_TIMEOUT_SECONDS=120
+    RERANKER_PROXY_MAX_CONCURRENCY=1
 
     REMOTE_MODEL_BASE_URL=https://ai.garion.us/v1
     REMOTE_MODEL_API_KEY=dummy
@@ -59,7 +63,6 @@ import base64
 import logging
 import os
 from contextlib import asynccontextmanager
-from functools import partial
 from typing import Any, List, Literal, Optional, Union
 
 import httpx
@@ -84,10 +87,6 @@ except Exception:
 
 logger = logging.getLogger("local_embedding_service")
 
-try:
-    from sentence_transformers import CrossEncoder
-except Exception:
-    CrossEncoder = None  # type: ignore[assignment]
 
 
 # -----------------------------------------------------------------------------
@@ -112,7 +111,7 @@ def _bearer_headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"}
 
 
-# Public/local model identity.
+# Public embedding-model identity.
 EMBEDDING_MODEL_ID = os.environ.get(
     "EMBEDDING_MODEL_ID", "mradermacher/Qwen3-Embedding-0.6B-GGUF"
 )
@@ -142,23 +141,44 @@ LLAMA_SERVER_HEALTH_TIMEOUT_SECONDS = float(
     os.environ.get("LLAMA_SERVER_HEALTH_TIMEOUT_SECONDS", "3")
 )
 
-# Local CPU reranker.
+# Native llama-server reranker backend.
+# LOAD_RERANKER is retained as a backward-compatible alias for older service
+# environment files; RERANKER_ENABLED takes precedence when set.
+RERANKER_ENABLED = _env_bool(
+    "RERANKER_ENABLED",
+    _env_bool("LOAD_RERANKER", True),
+)
 RERANKER_MODEL_ID = os.environ.get(
-    "RERANKER_MODEL_ID", "mixedbread-ai/mxbai-rerank-xsmall-v1"
+    "RERANKER_MODEL_ID", "mradermacher/Qwen3-Reranker-0.6B-GGUF"
 )
 RERANKER_MODEL_NAME = os.environ.get("RERANKER_MODEL_NAME", "rerank")
-RERANKER_DEVICE = os.environ.get("RERANKER_DEVICE", "cpu")
-RERANKER_MAX_LENGTH = int(os.environ.get("RERANKER_MAX_LENGTH", "512"))
-RERANKER_BATCH_SIZE = max(1, int(os.environ.get("RERANKER_BATCH_SIZE", "16")))
-RERANKER_MAX_CONCURRENCY = max(
-    1, int(os.environ.get("RERANKER_MAX_CONCURRENCY", "1"))
+RERANKER_SERVER_BASE_URL = os.environ.get(
+    "RERANKER_SERVER_BASE_URL", "http://127.0.0.1:8003"
 )
-LOAD_RERANKER = _env_bool("LOAD_RERANKER", True)
-HF_CACHE_DIR = (
-    os.environ.get("HF_HOME")
-    or os.environ.get("HF_HUB_CACHE")
-    or os.environ.get("HUGGINGFACE_HUB_CACHE")
-    or None
+RERANKER_SERVER_RERANK_PATH = os.environ.get(
+    "RERANKER_SERVER_RERANK_PATH", "/v1/rerank"
+)
+RERANKER_SERVER_HEALTH_PATH = os.environ.get(
+    "RERANKER_SERVER_HEALTH_PATH", "/health"
+)
+RERANKER_SERVER_MODEL_NAME = os.environ.get(
+    "RERANKER_SERVER_MODEL_NAME", "rerank"
+)
+RERANKER_SERVER_API_KEY = os.environ.get("RERANKER_SERVER_API_KEY", "")
+RERANKER_SERVER_TIMEOUT_SECONDS = float(
+    os.environ.get("RERANKER_SERVER_TIMEOUT_SECONDS", "120")
+)
+RERANKER_SERVER_HEALTH_TIMEOUT_SECONDS = float(
+    os.environ.get("RERANKER_SERVER_HEALTH_TIMEOUT_SECONDS", "3")
+)
+RERANKER_PROXY_MAX_CONCURRENCY = max(
+    1,
+    int(
+        os.environ.get(
+            "RERANKER_PROXY_MAX_CONCURRENCY",
+            os.environ.get("RERANKER_MAX_CONCURRENCY", "1"),
+        )
+    ),
 )
 
 # Generation-model proxy.
@@ -181,47 +201,7 @@ HTTP_MAX_KEEPALIVE_CONNECTIONS = max(
 # Runtime state and lifespan
 # -----------------------------------------------------------------------------
 
-reranker_model: Any = None
-reranker_load_error: Optional[str] = None
-reranker_semaphore = asyncio.Semaphore(RERANKER_MAX_CONCURRENCY)
-
-
-async def _load_reranker() -> None:
-    global reranker_model, reranker_load_error
-
-    if not LOAD_RERANKER:
-        logger.info("Reranker disabled by LOAD_RERANKER=false")
-        return
-
-    if CrossEncoder is None:
-        reranker_load_error = "sentence-transformers is not installed"
-        logger.warning("%s; reranker disabled", reranker_load_error)
-        return
-
-    logger.info(
-        "Loading CPU reranker model=%s device=%s max_length=%d",
-        RERANKER_MODEL_ID,
-        RERANKER_DEVICE,
-        RERANKER_MAX_LENGTH,
-    )
-    try:
-        reranker_model = await asyncio.to_thread(
-            CrossEncoder,
-            RERANKER_MODEL_ID,
-            device=RERANKER_DEVICE,
-            max_length=RERANKER_MAX_LENGTH,
-            cache_folder=HF_CACHE_DIR,
-            token=os.environ.get("HF_TOKEN"),
-        )
-        logger.info(
-            "Reranker loaded successfully as model=%s batch_size=%d",
-            RERANKER_MODEL_NAME,
-            RERANKER_BATCH_SIZE,
-        )
-    except Exception as exc:
-        reranker_load_error = str(exc)
-        reranker_model = None
-        logger.exception("Failed to load reranker model: %s", exc)
+reranker_semaphore = asyncio.Semaphore(RERANKER_PROXY_MAX_CONCURRENCY)
 
 
 @asynccontextmanager
@@ -232,11 +212,9 @@ async def lifespan(app: FastAPI):
     )
     app.state.http = httpx.AsyncClient(limits=limits, timeout=None)
 
-    await _load_reranker()
-
     try:
-        health = await _get_llama_health(app.state.http)
-        if health["healthy"]:
+        embedding_health = await _get_embedding_health(app.state.http)
+        if embedding_health["healthy"]:
             logger.info(
                 "llama-server embedding backend ready at %s",
                 LLAMA_SERVER_BASE_URL,
@@ -244,10 +222,25 @@ async def lifespan(app: FastAPI):
         else:
             logger.warning(
                 "llama-server embedding backend is not ready: %s",
-                health.get("detail"),
+                embedding_health.get("detail"),
             )
+
+        if RERANKER_ENABLED:
+            reranker_health = await _get_reranker_health(app.state.http)
+            if reranker_health["healthy"]:
+                logger.info(
+                    "llama-server reranker backend ready at %s",
+                    RERANKER_SERVER_BASE_URL,
+                )
+            else:
+                logger.warning(
+                    "llama-server reranker backend is not ready: %s",
+                    reranker_health.get("detail"),
+                )
+        else:
+            logger.info("Reranker proxy disabled by RERANKER_ENABLED=false")
     except Exception:
-        logger.exception("Initial llama-server health check failed")
+        logger.exception("Initial backend health checks failed")
 
     try:
         yield
@@ -256,8 +249,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Local Embedding + CPU Rerank + Generation Proxy",
-    version="2.0.0",
+    title="Local CUDA Embedding + CUDA Rerank + Generation Proxy",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
@@ -571,12 +564,18 @@ async def create_embeddings(request: OpenAIEmbeddingRequest):
 
 
 # -----------------------------------------------------------------------------
-# CPU reranker
+# Reranker proxy and compatibility transforms
 # -----------------------------------------------------------------------------
 
 
 def _validate_reranker_model_name(model: Optional[str]) -> None:
-    if model in (None, "", RERANKER_MODEL_NAME, RERANKER_MODEL_ID):
+    accepted = {
+        "",
+        RERANKER_MODEL_NAME,
+        RERANKER_MODEL_ID,
+        RERANKER_SERVER_MODEL_NAME,
+    }
+    if model is None or model in accepted:
         return
     raise HTTPException(
         status_code=404,
@@ -587,69 +586,145 @@ def _validate_reranker_model_name(model: Optional[str]) -> None:
     )
 
 
-def _rerank_impl(request: CohereRerankRequest) -> CohereRerankResponse:
-    if reranker_model is None:
-        detail = "Reranker model is not available"
-        if reranker_load_error:
-            detail = f"{detail}: {reranker_load_error}"
-        raise HTTPException(status_code=503, detail=detail)
+def _normalize_reranker_response(
+    upstream_payload: dict[str, Any],
+    *,
+    document_count: int,
+    top_n: Optional[int],
+) -> dict[str, Any]:
+    """Normalize llama-server's Jina-style response to the existing public schema."""
+    raw_results = upstream_payload.get("results")
+    if not isinstance(raw_results, list):
+        raise RuntimeError("llama-server reranker response has no valid 'results' list")
 
-    if not request.documents or request.top_n == 0:
-        return CohereRerankResponse(results=[])
+    normalized: list[dict[str, Union[int, float]]] = []
+    seen_indexes: set[int] = set()
 
-    pairs = [[request.query, document] for document in request.documents]
-    scores = reranker_model.predict(
-        pairs,
-        batch_size=RERANKER_BATCH_SIZE,
-        show_progress_bar=False,
-        convert_to_numpy=True,
-    )
-    scores_array = np.asarray(scores, dtype=np.float32).reshape(-1)
-    if scores_array.size != len(request.documents):
-        raise RuntimeError(
-            "Reranker returned an unexpected number of scores: "
-            f"expected={len(request.documents)}, actual={scores_array.size}"
+    for position, item in enumerate(raw_results):
+        if not isinstance(item, dict):
+            raise RuntimeError(f"Invalid reranker result at position {position}")
+
+        try:
+            index = int(item["index"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"Reranker result at position {position} has no valid index"
+            ) from exc
+
+        if not 0 <= index < document_count:
+            raise RuntimeError(
+                f"Reranker returned out-of-range document index={index}; "
+                f"document_count={document_count}"
+            )
+        if index in seen_indexes:
+            raise RuntimeError(f"Reranker returned duplicate document index={index}")
+        seen_indexes.add(index)
+
+        raw_score = item.get("relevance_score", item.get("score"))
+        try:
+            score = float(raw_score)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"Reranker result at position {position} has no valid relevance score"
+            ) from exc
+        if not np.isfinite(score):
+            raise RuntimeError(
+                f"Reranker returned a non-finite score for document index={index}"
+            )
+
+        normalized.append(
+            {
+                "index": index,
+                "relevance_score": score,
+            }
         )
 
-    indexed_scores = sorted(
-        enumerate(scores_array.tolist()),
-        key=lambda pair: pair[1],
-        reverse=True,
-    )
-    top_n = len(indexed_scores) if request.top_n is None else request.top_n
-    top_n = min(top_n, len(indexed_scores))
+    # Preserve the prior CPU implementation's explicit descending-score ordering,
+    # even if an upstream llama.cpp version changes its response ordering.
+    normalized.sort(key=lambda item: float(item["relevance_score"]), reverse=True)
 
-    return CohereRerankResponse(
-        results=[
-            RerankResult(index=index, relevance_score=float(score))
-            for index, score in indexed_scores[:top_n]
-        ]
-    )
+    limit = len(normalized) if top_n is None else min(top_n, len(normalized))
+    return {"results": normalized[:limit]}
 
 
-async def _run_rerank(request: CohereRerankRequest) -> CohereRerankResponse:
+async def _run_rerank(request: CohereRerankRequest) -> Response:
     _validate_reranker_model_name(request.model)
+
+    if not RERANKER_ENABLED:
+        raise HTTPException(status_code=503, detail="Reranker proxy is disabled")
+    if not request.documents or request.top_n == 0:
+        return JSONResponse(content={"results": []})
+
+    upstream_payload: dict[str, Any] = {
+        "model": RERANKER_SERVER_MODEL_NAME,
+        "query": request.query,
+        "documents": request.documents,
+    }
+    if request.top_n is not None:
+        upstream_payload["top_n"] = request.top_n
+
+    client: httpx.AsyncClient = app.state.http
+    target_url = _join_url(
+        RERANKER_SERVER_BASE_URL,
+        RERANKER_SERVER_RERANK_PATH,
+    )
+
     async with reranker_semaphore:
         try:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, partial(_rerank_impl, request))
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Reranking failed")
+            upstream = await client.post(
+                target_url,
+                json=upstream_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    **_bearer_headers(RERANKER_SERVER_API_KEY),
+                },
+                timeout=RERANKER_SERVER_TIMEOUT_SECONDS,
+            )
+        except httpx.RequestError as exc:
+            logger.error("llama-server reranker request failed: %s", exc)
             raise HTTPException(
-                status_code=500,
-                detail=f"Reranking failed: {exc}",
+                status_code=503,
+                detail=f"llama-server reranker backend unavailable: {exc}",
             ) from exc
+
+    if upstream.status_code >= 400:
+        logger.warning(
+            "llama-server reranker request returned status=%d body=%s",
+            upstream.status_code,
+            upstream.text[:1000],
+        )
+        return Response(
+            content=upstream.content,
+            status_code=upstream.status_code,
+            headers=_forward_response_headers(upstream),
+            media_type=upstream.headers.get("content-type", "application/json"),
+        )
+
+    try:
+        payload = upstream.json()
+        if not isinstance(payload, dict):
+            raise RuntimeError("llama-server returned a non-object JSON response")
+        normalized = _normalize_reranker_response(
+            payload,
+            document_count=len(request.documents),
+            top_n=request.top_n,
+        )
+    except Exception as exc:
+        logger.exception("Invalid response from llama-server reranker backend")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Invalid llama-server reranker response: {exc}",
+        ) from exc
+
+    return JSONResponse(content=normalized)
 
 
 @app.post("/v1/rerank", response_model=CohereRerankResponse)
-async def rerank_v1(request: CohereRerankRequest):
-    return await _run_rerank(request)
-
-
+@app.post("/v1/reranking", response_model=CohereRerankResponse)
 @app.post("/v2/rerank", response_model=CohereRerankResponse)
-async def rerank_v2(request: CohereRerankRequest):
+@app.post("/rerank", response_model=CohereRerankResponse)
+@app.post("/reranking", response_model=CohereRerankResponse)
+async def rerank(request: CohereRerankRequest):
     return await _run_rerank(request)
 
 
@@ -678,13 +753,20 @@ async def responses(request: Request):
 # -----------------------------------------------------------------------------
 
 
-async def _get_llama_health(client: httpx.AsyncClient) -> dict[str, Any]:
-    url = _join_url(LLAMA_SERVER_BASE_URL, LLAMA_SERVER_HEALTH_PATH)
+async def _get_backend_health(
+    client: httpx.AsyncClient,
+    *,
+    base_url: str,
+    health_path: str,
+    api_key: str,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    url = _join_url(base_url, health_path)
     try:
         response = await client.get(
             url,
-            headers=_bearer_headers(LLAMA_SERVER_API_KEY),
-            timeout=LLAMA_SERVER_HEALTH_TIMEOUT_SECONDS,
+            headers=_bearer_headers(api_key),
+            timeout=timeout_seconds,
         )
         try:
             body: Any = response.json()
@@ -707,6 +789,34 @@ async def _get_llama_health(client: httpx.AsyncClient) -> dict[str, Any]:
         }
 
 
+async def _get_embedding_health(client: httpx.AsyncClient) -> dict[str, Any]:
+    return await _get_backend_health(
+        client,
+        base_url=LLAMA_SERVER_BASE_URL,
+        health_path=LLAMA_SERVER_HEALTH_PATH,
+        api_key=LLAMA_SERVER_API_KEY,
+        timeout_seconds=LLAMA_SERVER_HEALTH_TIMEOUT_SECONDS,
+    )
+
+
+async def _get_reranker_health(client: httpx.AsyncClient) -> dict[str, Any]:
+    if not RERANKER_ENABLED:
+        return {
+            "healthy": False,
+            "status_code": None,
+            "url": None,
+            "body": None,
+            "detail": "disabled",
+        }
+    return await _get_backend_health(
+        client,
+        base_url=RERANKER_SERVER_BASE_URL,
+        health_path=RERANKER_SERVER_HEALTH_PATH,
+        api_key=RERANKER_SERVER_API_KEY,
+        timeout_seconds=RERANKER_SERVER_HEALTH_TIMEOUT_SECONDS,
+    )
+
+
 @app.get("/v1/models")
 async def list_models(request: Request):
     local_models: list[dict[str, Any]] = [
@@ -718,13 +828,13 @@ async def list_models(request: Request):
             "root": EMBEDDING_MODEL_ID,
         }
     ]
-    if LOAD_RERANKER:
+    if RERANKER_ENABLED:
         local_models.append(
             {
                 "id": RERANKER_MODEL_NAME,
                 "object": "model",
                 "created": 0,
-                "owned_by": "local-cpu",
+                "owned_by": "local-llama-server",
                 "root": RERANKER_MODEL_ID,
             }
         )
@@ -774,13 +884,15 @@ async def list_models(request: Request):
 @app.get("/health")
 @app.get("/v1/health")
 async def health_check(request: Request):
-    llama_health = await _get_llama_health(request.app.state.http)
-    reranker_ok = reranker_model is not None
+    embedding_health, reranker_health = await asyncio.gather(
+        _get_embedding_health(request.app.state.http),
+        _get_reranker_health(request.app.state.http),
+    )
 
-    if not llama_health["healthy"]:
+    if not embedding_health["healthy"]:
         overall_status = "error"
         http_status = 503
-    elif LOAD_RERANKER and not reranker_ok:
+    elif RERANKER_ENABLED and not reranker_health["healthy"]:
         overall_status = "degraded"
         http_status = 200
     else:
@@ -792,19 +904,25 @@ async def health_check(request: Request):
         content={
             "status": overall_status,
             "embedding_backend": "llama-server",
-            "embedding_model_loaded": bool(llama_health["healthy"]),
+            "embedding_model_loaded": bool(embedding_health["healthy"]),
             "embedding_model_id": EMBEDDING_MODEL_ID,
             "embedding_model_name": EMBEDDING_MODEL_NAME,
             "embedding_expected_dimensions": EMBEDDING_EXPECTED_DIMENSIONS,
             "llama_server_base_url": LLAMA_SERVER_BASE_URL,
             "llama_server_model_name": LLAMA_SERVER_MODEL_NAME,
-            "llama_server": llama_health,
-            "reranker_enabled": LOAD_RERANKER,
-            "reranker_model_loaded": reranker_ok,
-            "reranker_model_id": RERANKER_MODEL_ID if LOAD_RERANKER else None,
-            "reranker_model_name": RERANKER_MODEL_NAME if LOAD_RERANKER else None,
-            "reranker_device": RERANKER_DEVICE if LOAD_RERANKER else None,
-            "reranker_load_error": reranker_load_error,
+            "llama_server": embedding_health,
+            "reranker_backend": "llama-server" if RERANKER_ENABLED else None,
+            "reranker_enabled": RERANKER_ENABLED,
+            "reranker_model_loaded": bool(reranker_health["healthy"]),
+            "reranker_model_id": RERANKER_MODEL_ID if RERANKER_ENABLED else None,
+            "reranker_model_name": RERANKER_MODEL_NAME if RERANKER_ENABLED else None,
+            "reranker_server_base_url": (
+                RERANKER_SERVER_BASE_URL if RERANKER_ENABLED else None
+            ),
+            "reranker_server_model_name": (
+                RERANKER_SERVER_MODEL_NAME if RERANKER_ENABLED else None
+            ),
+            "reranker_server": reranker_health,
             "generation_backend": REMOTE_MODEL_BASE_URL,
             "generation_model_name": REMOTE_MODEL_NAME,
         },
@@ -814,7 +932,7 @@ async def health_check(request: Request):
 @app.get("/")
 async def root():
     return {
-        "service": "local embedding/rerank/generation proxy",
+        "service": "local CUDA embedding/rerank/generation proxy",
         "status_endpoint": "/health",
         "embedding_endpoint": "/v1/embeddings",
         "rerank_endpoints": ["/v1/rerank", "/v2/rerank"],
