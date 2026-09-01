@@ -6,13 +6,9 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi",
-    "gunicorn",
     "httpx",
     "huggingface-hub",
     "numpy",
-    "pydantic",
-    "sentence-transformers",
-    "transformers",
-    "uvicorn",
+    "uvicorn[standard]",
     "python-dotenv",
 ]

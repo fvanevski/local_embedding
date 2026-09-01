@@ -120,6 +120,7 @@ EMBEDDING_EXPECTED_DIMENSIONS = int(
     os.environ.get("EMBEDDING_EXPECTED_DIMENSIONS", "1024")
 )
 EMBEDDING_PREFIX = os.environ.get("EMBEDDING_PREFIX", "")
+EMBEDDING_MAX_CHARS = int(os.environ.get("EMBEDDING_MAX_CHARS", "4000"))
 EMBEDDING_RENORMALIZE_TRUNCATED = _env_bool(
     "EMBEDDING_RENORMALIZE_TRUNCATED", True
 )
@@ -141,15 +142,28 @@ LLAMA_SERVER_HEALTH_TIMEOUT_SECONDS = float(
     os.environ.get("LLAMA_SERVER_HEALTH_TIMEOUT_SECONDS", "3")
 )
 
-# Native llama-server reranker backend.
+# Native llama-server reranker backend / In-process ONNX CPU reranker.
 # LOAD_RERANKER is retained as a backward-compatible alias for older service
 # environment files; RERANKER_ENABLED takes precedence when set.
 RERANKER_ENABLED = _env_bool(
     "RERANKER_ENABLED",
     _env_bool("LOAD_RERANKER", True),
 )
+RERANKER_BACKEND = os.environ.get("RERANKER_BACKEND", "onnx").lower()
+RERANKER_ONNX_REPO_ID = os.environ.get(
+    "RERANKER_ONNX_REPO_ID", "onnx-community/bge-reranker-v2-m3-ONNX"
+)
+RERANKER_ONNX_MODEL_FILE = os.environ.get(
+    "RERANKER_ONNX_MODEL_FILE", "onnx/model_quantized.onnx"
+)
+RERANKER_ONNX_TOKENIZER_FILE = os.environ.get(
+    "RERANKER_ONNX_TOKENIZER_FILE", "tokenizer.json"
+)
+RERANKER_ONNX_MAX_LENGTH = int(os.environ.get("RERANKER_ONNX_MAX_LENGTH", "8192"))
+RERANKER_CPU_THREADS = int(os.environ.get("RERANKER_CPU_THREADS", "8"))
+
 RERANKER_MODEL_ID = os.environ.get(
-    "RERANKER_MODEL_ID", "mradermacher/Qwen3-Reranker-0.6B-GGUF"
+    "RERANKER_MODEL_ID", RERANKER_ONNX_REPO_ID if RERANKER_BACKEND == "onnx" else "magicunicorn/bge-reranker-base-Q4_K_M-GGUF"
 )
 RERANKER_MODEL_NAME = os.environ.get("RERANKER_MODEL_NAME", "rerank")
 RERANKER_SERVER_BASE_URL = os.environ.get(
@@ -176,10 +190,12 @@ RERANKER_PROXY_MAX_CONCURRENCY = max(
     int(
         os.environ.get(
             "RERANKER_PROXY_MAX_CONCURRENCY",
-            os.environ.get("RERANKER_MAX_CONCURRENCY", "1"),
+            os.environ.get("RERANKER_MAX_CONCURRENCY", "4"),
         )
     ),
 )
+RERANKER_MAX_DOC_CHARS = int(os.environ.get("RERANKER_MAX_DOC_CHARS", "3000"))
+RERANKER_MAX_QUERY_CHARS = int(os.environ.get("RERANKER_MAX_QUERY_CHARS", "800"))
 
 # Generation-model proxy.
 REMOTE_MODEL_BASE_URL = os.environ.get(
@@ -198,6 +214,98 @@ HTTP_MAX_KEEPALIVE_CONNECTIONS = max(
 
 
 # -----------------------------------------------------------------------------
+# In-process ONNX Runtime CPU Reranker Engine
+# -----------------------------------------------------------------------------
+
+
+class OnnxRerankerEngine:
+    """High-performance CPU reranker engine powered by ONNX Runtime."""
+
+    def __init__(
+        self,
+        repo_id: str,
+        model_file: str,
+        tokenizer_file: str,
+        max_length: int = 4096,
+        threads: int = 8,
+    ) -> None:
+        self.repo_id = repo_id
+        self.model_file = model_file
+        self.tokenizer_file = tokenizer_file
+        self.max_length = max_length
+        self.threads = threads
+        self.session = None
+        self.tokenizer = None
+        self.loaded = False
+
+    def load(self) -> None:
+        import os
+        os.environ["OMP_NUM_THREADS"] = str(self.threads)
+        os.environ["MKL_NUM_THREADS"] = str(self.threads)
+
+        from huggingface_hub import hf_hub_download
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        tok_path = hf_hub_download(repo_id=self.repo_id, filename=self.tokenizer_file)
+        model_path = hf_hub_download(repo_id=self.repo_id, filename=self.model_file)
+
+        tokenizer = Tokenizer.from_file(tok_path)
+        tokenizer.enable_truncation(max_length=self.max_length)
+        tokenizer.enable_padding(pad_to_multiple_of=8)
+
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = self.threads
+        sess_opts.inter_op_num_threads = 4
+        sess_opts.execution_mode = ort.ExecutionMode.ORT_PARALLEL
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "1")
+        session = ort.InferenceSession(
+            model_path, sess_opts, providers=["CPUExecutionProvider"]
+        )
+
+        self.tokenizer = tokenizer
+        self.session = session
+        self.loaded = True
+
+        # Warmup execution
+        self.compute("warmup query", ["warmup document"])
+        logger.info(
+            "In-process ONNX CPU reranker engine loaded successfully from %s (max_length=%d, threads=%d)",
+            self.repo_id,
+            self.max_length,
+            self.threads,
+        )
+
+    def compute(self, query: str, documents: list[str]) -> list[float]:
+        if not documents:
+            return []
+        if not self.loaded or self.session is None or self.tokenizer is None:
+            raise RuntimeError("ONNX reranker engine is not loaded")
+
+        pairs = [(query, doc) for doc in documents]
+        encoded = self.tokenizer.encode_batch(pairs)
+
+        input_ids = np.array([e.ids for e in encoded], dtype=np.int64)
+        attention_mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
+
+        outputs = self.session.run(
+            None,
+            {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+            },
+        )
+        logits = outputs[0].squeeze(-1)
+        if logits.ndim == 0:
+            logits = np.array([float(logits)])
+
+        # Sigmoid normalization into [0.0, 1.0]
+        probs = 1.0 / (1.0 + np.exp(-logits))
+        return probs.tolist()
+
+
+# -----------------------------------------------------------------------------
 # Runtime state and lifespan
 # -----------------------------------------------------------------------------
 
@@ -211,6 +319,7 @@ async def lifespan(app: FastAPI):
         max_keepalive_connections=HTTP_MAX_KEEPALIVE_CONNECTIONS,
     )
     app.state.http = httpx.AsyncClient(limits=limits, timeout=None)
+    app.state.reranker = None
 
     try:
         embedding_health = await _get_embedding_health(app.state.http)
@@ -226,19 +335,34 @@ async def lifespan(app: FastAPI):
             )
 
         if RERANKER_ENABLED:
-            reranker_health = await _get_reranker_health(app.state.http)
-            if reranker_health["healthy"]:
-                logger.info(
-                    "llama-server reranker backend ready at %s",
-                    RERANKER_SERVER_BASE_URL,
-                )
+            if RERANKER_BACKEND == "onnx":
+                try:
+                    engine = OnnxRerankerEngine(
+                        repo_id=RERANKER_ONNX_REPO_ID,
+                        model_file=RERANKER_ONNX_MODEL_FILE,
+                        tokenizer_file=RERANKER_ONNX_TOKENIZER_FILE,
+                        max_length=RERANKER_ONNX_MAX_LENGTH,
+                        threads=RERANKER_CPU_THREADS,
+                    )
+                    engine.load()
+                    app.state.reranker = engine
+                except Exception as exc:
+                    logger.exception("Failed to load in-process ONNX reranker: %s", exc)
+                    app.state.reranker = None
             else:
-                logger.warning(
-                    "llama-server reranker backend is not ready: %s",
-                    reranker_health.get("detail"),
-                )
+                reranker_health = await _get_reranker_health(app.state.http, app)
+                if reranker_health["healthy"]:
+                    logger.info(
+                        "llama-server reranker backend ready at %s",
+                        RERANKER_SERVER_BASE_URL,
+                    )
+                else:
+                    logger.warning(
+                        "llama-server reranker backend is not ready: %s",
+                        reranker_health.get("detail"),
+                    )
         else:
-            logger.info("Reranker proxy disabled by RERANKER_ENABLED=false")
+            logger.info("Reranker disabled by RERANKER_ENABLED=false")
     except Exception:
         logger.exception("Initial backend health checks failed")
 
@@ -383,9 +507,16 @@ def _validate_embedding_model_name(model: Optional[str]) -> None:
     )
 
 
+def _truncate_input_text(text: str) -> str:
+    if EMBEDDING_MAX_CHARS > 0 and len(text) > EMBEDDING_MAX_CHARS:
+        return text[:EMBEDDING_MAX_CHARS]
+    return text
+
+
 def _prepare_embedding_inputs(value: Union[str, List[str]]) -> Union[str, List[str]]:
     if isinstance(value, str):
-        return f"{EMBEDDING_PREFIX}{value}" if EMBEDDING_PREFIX else value
+        text = _truncate_input_text(value)
+        return f"{EMBEDDING_PREFIX}{text}" if EMBEDDING_PREFIX else text
 
     if not value:
         raise HTTPException(status_code=400, detail="input must not be empty")
@@ -394,9 +525,10 @@ def _prepare_embedding_inputs(value: Union[str, List[str]]) -> Union[str, List[s
             status_code=400,
             detail="input must be a string or a list of strings",
         )
+    truncated_items = [_truncate_input_text(item) for item in value]
     if not EMBEDDING_PREFIX:
-        return value
-    return [f"{EMBEDDING_PREFIX}{item}" for item in value]
+        return truncated_items
+    return [f"{EMBEDDING_PREFIX}{item}" for item in truncated_items]
 
 
 def _l2_normalize(vector: np.ndarray) -> np.ndarray:
@@ -573,6 +705,7 @@ def _validate_reranker_model_name(model: Optional[str]) -> None:
         "",
         RERANKER_MODEL_NAME,
         RERANKER_MODEL_ID,
+        RERANKER_ONNX_REPO_ID,
         RERANKER_SERVER_MODEL_NAME,
     }
     if model is None or model in accepted:
@@ -632,15 +765,17 @@ def _normalize_reranker_response(
                 f"Reranker returned a non-finite score for document index={index}"
             )
 
+        # llama.cpp BGE reranker returns unnormalized logits. Normalize to [0, 1] via sigmoid.
+        normalized_score = float(1.0 / (1.0 + np.exp(-score)))
+
         normalized.append(
             {
                 "index": index,
-                "relevance_score": score,
+                "relevance_score": normalized_score,
             }
         )
 
-    # Preserve the prior CPU implementation's explicit descending-score ordering,
-    # even if an upstream llama.cpp version changes its response ordering.
+    # Preserve explicit descending-score ordering
     normalized.sort(key=lambda item: float(item["relevance_score"]), reverse=True)
 
     limit = len(normalized) if top_n is None else min(top_n, len(normalized))
@@ -655,10 +790,45 @@ async def _run_rerank(request: CohereRerankRequest) -> Response:
     if not request.documents or request.top_n == 0:
         return JSONResponse(content={"results": []})
 
+    query = (
+        request.query[:RERANKER_MAX_QUERY_CHARS]
+        if RERANKER_MAX_QUERY_CHARS > 0 and len(request.query) > RERANKER_MAX_QUERY_CHARS
+        else request.query
+    )
+    documents = [
+        (doc[:RERANKER_MAX_DOC_CHARS] if RERANKER_MAX_DOC_CHARS > 0 and len(doc) > RERANKER_MAX_DOC_CHARS else doc)
+        for doc in request.documents
+    ]
+
+    # In-process ONNX Runtime CPU execution
+    if RERANKER_BACKEND == "onnx":
+        engine = getattr(app.state, "reranker", None)
+        if engine is None or not getattr(engine, "loaded", False):
+            raise HTTPException(
+                status_code=503,
+                detail="In-process ONNX reranker engine is not ready",
+            )
+        try:
+            probs = await asyncio.to_thread(engine.compute, query, documents)
+            results = [
+                {"index": idx, "relevance_score": float(prob)}
+                for idx, prob in enumerate(probs)
+            ]
+            results.sort(key=lambda item: item["relevance_score"], reverse=True)
+            limit = len(results) if request.top_n is None else min(request.top_n, len(results))
+            return JSONResponse(content={"results": results[:limit]})
+        except Exception as exc:
+            logger.exception("In-process ONNX reranker computation failed")
+            raise HTTPException(
+                status_code=500,
+                detail=f"ONNX reranker error: {exc}",
+            ) from exc
+
+    # Native llama-server fallback
     upstream_payload: dict[str, Any] = {
         "model": RERANKER_SERVER_MODEL_NAME,
-        "query": request.query,
-        "documents": request.documents,
+        "query": query,
+        "documents": documents,
     }
     if request.top_n is not None:
         upstream_payload["top_n"] = request.top_n
@@ -799,7 +969,10 @@ async def _get_embedding_health(client: httpx.AsyncClient) -> dict[str, Any]:
     )
 
 
-async def _get_reranker_health(client: httpx.AsyncClient) -> dict[str, Any]:
+async def _get_reranker_health(
+    client: httpx.AsyncClient,
+    app_instance: Optional[FastAPI] = None,
+) -> dict[str, Any]:
     if not RERANKER_ENABLED:
         return {
             "healthy": False,
@@ -807,6 +980,17 @@ async def _get_reranker_health(client: httpx.AsyncClient) -> dict[str, Any]:
             "url": None,
             "body": None,
             "detail": "disabled",
+        }
+    if RERANKER_BACKEND == "onnx":
+        target_app = app_instance or app
+        engine = getattr(target_app.state if target_app else None, "reranker", None)
+        is_ready = engine is not None and getattr(engine, "loaded", False)
+        return {
+            "healthy": is_ready,
+            "status_code": 200 if is_ready else 503,
+            "url": "in-process://onnxruntime-cpu",
+            "body": {"status": "ok" if is_ready else "not_loaded"},
+            "detail": None if is_ready else "ONNX reranker engine is not loaded",
         }
     return await _get_backend_health(
         client,
@@ -834,8 +1018,8 @@ async def list_models(request: Request):
                 "id": RERANKER_MODEL_NAME,
                 "object": "model",
                 "created": 0,
-                "owned_by": "local-llama-server",
-                "root": RERANKER_MODEL_ID,
+                "owned_by": "in-process-onnx" if RERANKER_BACKEND == "onnx" else "local-llama-server",
+                "root": RERANKER_ONNX_REPO_ID if RERANKER_BACKEND == "onnx" else RERANKER_MODEL_ID,
             }
         )
 
@@ -886,7 +1070,7 @@ async def list_models(request: Request):
 async def health_check(request: Request):
     embedding_health, reranker_health = await asyncio.gather(
         _get_embedding_health(request.app.state.http),
-        _get_reranker_health(request.app.state.http),
+        _get_reranker_health(request.app.state.http, request.app),
     )
 
     if not embedding_health["healthy"]:
@@ -898,6 +1082,17 @@ async def health_check(request: Request):
     else:
         overall_status = "ok"
         http_status = 200
+
+    backend_type = (
+        "onnxruntime-cpu"
+        if (RERANKER_ENABLED and RERANKER_BACKEND == "onnx")
+        else ("llama-server" if RERANKER_ENABLED else None)
+    )
+    active_reranker_model = (
+        RERANKER_ONNX_REPO_ID
+        if (RERANKER_ENABLED and RERANKER_BACKEND == "onnx")
+        else (RERANKER_MODEL_ID if RERANKER_ENABLED else None)
+    )
 
     return JSONResponse(
         status_code=http_status,
@@ -911,16 +1106,16 @@ async def health_check(request: Request):
             "llama_server_base_url": LLAMA_SERVER_BASE_URL,
             "llama_server_model_name": LLAMA_SERVER_MODEL_NAME,
             "llama_server": embedding_health,
-            "reranker_backend": "llama-server" if RERANKER_ENABLED else None,
+            "reranker_backend": backend_type,
             "reranker_enabled": RERANKER_ENABLED,
             "reranker_model_loaded": bool(reranker_health["healthy"]),
-            "reranker_model_id": RERANKER_MODEL_ID if RERANKER_ENABLED else None,
+            "reranker_model_id": active_reranker_model,
             "reranker_model_name": RERANKER_MODEL_NAME if RERANKER_ENABLED else None,
             "reranker_server_base_url": (
-                RERANKER_SERVER_BASE_URL if RERANKER_ENABLED else None
+                "in-process" if RERANKER_BACKEND == "onnx" else (RERANKER_SERVER_BASE_URL if RERANKER_ENABLED else None)
             ),
             "reranker_server_model_name": (
-                RERANKER_SERVER_MODEL_NAME if RERANKER_ENABLED else None
+                RERANKER_MODEL_NAME if RERANKER_BACKEND == "onnx" else (RERANKER_SERVER_MODEL_NAME if RERANKER_ENABLED else None)
             ),
             "reranker_server": reranker_health,
             "generation_backend": REMOTE_MODEL_BASE_URL,
