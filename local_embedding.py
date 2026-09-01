@@ -5,22 +5,20 @@ Architecture
 ------------
 - ``/v1/embeddings`` proxies to a CUDA-enabled ``llama-server`` listening on
   ``127.0.0.1:8005`` and serving Qwen3-Embedding-0.6B Q8_0.
-- ``/v1/rerank`` and ``/v2/rerank`` proxy to a second CUDA-enabled
-  ``llama-server`` listening on ``127.0.0.1:8003`` and serving
-  Qwen3-Reranker-0.6B Q6_K with rank pooling.
+- ``/v1/rerank`` and ``/v2/rerank`` use an in-process ONNX reranker with a configurable
+  CPU or CUDA execution provider.
 - ``/v1/chat/completions``, ``/v1/completions``, and ``/v1/responses`` proxy to
   the configured remote/OpenAI-compatible generation server.
 - This FastAPI service listens on port 8004 by default.
 
 Required packages
 -----------------
-    pip install fastapi uvicorn httpx python-dotenv numpy
+    pip install fastapi uvicorn httpx python-dotenv numpy onnxruntime-gpu tokenizers
 
-The embedding and reranker models are not loaded by Python. They must already
-be served by separate llama-server processes:
+The embedding model is not loaded by Python. It must already be served by a separate
+llama-server process:
 
 - Embedding: http://127.0.0.1:8005
-- Reranker:  http://127.0.0.1:8003
 
 Important environment variables
 -------------------------------
@@ -160,6 +158,15 @@ RERANKER_ONNX_TOKENIZER_FILE = os.environ.get(
     "RERANKER_ONNX_TOKENIZER_FILE", "tokenizer.json"
 )
 RERANKER_ONNX_MAX_LENGTH = int(os.environ.get("RERANKER_ONNX_MAX_LENGTH", "8192"))
+
+RERANKER_ONNX_PROVIDER = os.environ.get(
+    "RERANKER_ONNX_PROVIDER",
+    "CPUExecutionProvider",
+)
+RERANKER_ONNX_DEVICE_ID = int(
+    os.environ.get("RERANKER_ONNX_DEVICE_ID", "0")
+)
+
 RERANKER_CPU_THREADS = int(os.environ.get("RERANKER_CPU_THREADS", "8"))
 
 RERANKER_MODEL_ID = os.environ.get(
@@ -228,24 +235,29 @@ class OnnxRerankerEngine:
         tokenizer_file: str,
         max_length: int = 4096,
         threads: int = 8,
+        provider: str = "CPUExecutionProvider",
+        device_id: int = 0,
     ) -> None:
         self.repo_id = repo_id
         self.model_file = model_file
         self.tokenizer_file = tokenizer_file
         self.max_length = max_length
         self.threads = threads
+        self.provider = provider
+        self.device_id = device_id
         self.session = None
         self.tokenizer = None
         self.loaded = False
 
     def load(self) -> None:
         import os
-        os.environ["OMP_NUM_THREADS"] = str(self.threads)
-        os.environ["MKL_NUM_THREADS"] = str(self.threads)
-
         from huggingface_hub import hf_hub_download
         import onnxruntime as ort
         from tokenizers import Tokenizer
+
+        available_providers = ort.get_available_providers()
+        if self.provider not in available_providers:
+            raise RuntimeError(f"Configured provider '{self.provider}' is not available. Available: {available_providers}")
 
         tok_path = hf_hub_download(repo_id=self.repo_id, filename=self.tokenizer_file)
         model_path = hf_hub_download(repo_id=self.repo_id, filename=self.model_file)
@@ -255,14 +267,35 @@ class OnnxRerankerEngine:
         tokenizer.enable_padding(pad_to_multiple_of=8)
 
         sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = self.threads
-        sess_opts.inter_op_num_threads = 4
-        sess_opts.execution_mode = ort.ExecutionMode.ORT_PARALLEL
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "1")
+        
+        if self.provider == "CPUExecutionProvider":
+            os.environ["OMP_NUM_THREADS"] = str(self.threads)
+            os.environ["MKL_NUM_THREADS"] = str(self.threads)
+            sess_opts.intra_op_num_threads = self.threads
+            sess_opts.inter_op_num_threads = 4
+            sess_opts.execution_mode = ort.ExecutionMode.ORT_PARALLEL
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "1")
+            providers = ["CPUExecutionProvider"]
+        elif self.provider == "CUDAExecutionProvider":
+            providers = [
+                (
+                    "CUDAExecutionProvider",
+                    {
+                        "device_id": self.device_id,
+                    },
+                )
+            ]
+        else:
+            providers = [self.provider]
+
         session = ort.InferenceSession(
-            model_path, sess_opts, providers=["CPUExecutionProvider"]
+            model_path, sess_opts, providers=providers
         )
+        
+        active_providers = session.get_providers()
+        if self.provider not in active_providers:
+            raise RuntimeError(f"Requested provider '{self.provider}' is not in active providers: {active_providers}")
 
         self.tokenizer = tokenizer
         self.session = session
@@ -271,8 +304,12 @@ class OnnxRerankerEngine:
         # Warmup execution
         self.compute("warmup query", ["warmup document"])
         logger.info(
-            "In-process ONNX CPU reranker engine loaded successfully from %s (max_length=%d, threads=%d)",
+            "In-process ONNX reranker engine loaded successfully from %s (model_file=%s, provider=%s, active_providers=%s, device_id=%d, max_length=%d, threads=%d)",
             self.repo_id,
+            self.model_file,
+            self.provider,
+            active_providers,
+            self.device_id,
             self.max_length,
             self.threads,
         )
@@ -288,13 +325,23 @@ class OnnxRerankerEngine:
 
         input_ids = np.array([e.ids for e in encoded], dtype=np.int64)
         attention_mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
+        
+        inputs = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+        }
+        
+        expected_inputs = [i.name for i in self.session.get_inputs()]
+        if "token_type_ids" in expected_inputs:
+            inputs["token_type_ids"] = np.array([e.type_ids for e in encoded], dtype=np.int64)
+            
+        for i_name in expected_inputs:
+            if i_name not in inputs:
+                raise RuntimeError(f"Unsupported graph input required by ONNX model: {i_name}")
 
         outputs = self.session.run(
             None,
-            {
-                "input_ids": input_ids,
-                "attention_mask": attention_mask,
-            },
+            inputs,
         )
         logits = outputs[0].squeeze(-1)
         if logits.ndim == 0:
@@ -343,6 +390,8 @@ async def lifespan(app: FastAPI):
                         tokenizer_file=RERANKER_ONNX_TOKENIZER_FILE,
                         max_length=RERANKER_ONNX_MAX_LENGTH,
                         threads=RERANKER_CPU_THREADS,
+                        provider=RERANKER_ONNX_PROVIDER,
+                        device_id=RERANKER_ONNX_DEVICE_ID,
                     )
                     engine.load()
                     app.state.reranker = engine
@@ -809,7 +858,8 @@ async def _run_rerank(request: CohereRerankRequest) -> Response:
                 detail="In-process ONNX reranker engine is not ready",
             )
         try:
-            probs = await asyncio.to_thread(engine.compute, query, documents)
+            async with reranker_semaphore:
+                probs = await asyncio.to_thread(engine.compute, query, documents)
             results = [
                 {"index": idx, "relevance_score": float(prob)}
                 for idx, prob in enumerate(probs)
@@ -985,12 +1035,20 @@ async def _get_reranker_health(
         target_app = app_instance or app
         engine = getattr(target_app.state if target_app else None, "reranker", None)
         is_ready = engine is not None and getattr(engine, "loaded", False)
+        
+        provider = engine.provider if engine else "CPUExecutionProvider"
+        active_providers = engine.session.get_providers() if engine and getattr(engine, "session", None) else []
+        backend_str = "onnxruntime-cuda" if provider == "CUDAExecutionProvider" else "onnxruntime-cpu"
+
         return {
             "healthy": is_ready,
             "status_code": 200 if is_ready else 503,
-            "url": "in-process://onnxruntime-cpu",
+            "url": f"in-process://{backend_str}",
             "body": {"status": "ok" if is_ready else "not_loaded"},
             "detail": None if is_ready else "ONNX reranker engine is not loaded",
+            "reranker_backend": backend_str,
+            "reranker_provider": provider,
+            "reranker_active_providers": active_providers,
         }
     return await _get_backend_health(
         client,
@@ -1084,7 +1142,7 @@ async def health_check(request: Request):
         http_status = 200
 
     backend_type = (
-        "onnxruntime-cpu"
+        reranker_health.get("reranker_backend", "onnxruntime-cpu")
         if (RERANKER_ENABLED and RERANKER_BACKEND == "onnx")
         else ("llama-server" if RERANKER_ENABLED else None)
     )

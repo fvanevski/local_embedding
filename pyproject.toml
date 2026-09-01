@@ -11,4 +11,6 @@ dependencies = [
     "numpy",
     "uvicorn[standard]",
     "python-dotenv",
+    "onnxruntime-gpu>=1.27,<1.30",
+    "tokenizers",
 ]

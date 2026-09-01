@@ -5,7 +5,7 @@ After=network.target
 [Service]
 WorkingDirectory=/path/to/working/directory/local_embedding
 
-ExecStart=/path/to/working/directory/local_embedding/.venv/bin/gunicorn local_embedding:app --workers 2 --worker-class uvicorn.workers.UvicornWorker --timeout 300 -b 127.0.0.1:8004
+ExecStart=/path/to/working/directory/local_embedding/.venv/bin/gunicorn local_embedding:app --workers 1 --worker-class uvicorn.workers.UvicornWorker --timeout 300 -b 127.0.0.1:8004
 
 Restart=on-failure
 RestartSec=5s
