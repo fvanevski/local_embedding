@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible embedding/rerank server and chat-model proxy.
+"""OpenAI-compatible TEI embedding, CPU ONNX rerank, and chat-model proxy.
 
 Architecture
 ------------
-- ``/v1/embeddings`` proxies to a CUDA-enabled ``llama-server`` listening on
-  ``127.0.0.1:8005`` and serving Qwen3-Embedding-0.6B Q8_0.
-- ``/v1/rerank`` and ``/v2/rerank`` use an in-process ONNX reranker with a configurable
-  CPU or CUDA execution provider.
+- ``/v1/embeddings`` proxies to the CUDA-enabled Qwen3 TEI server on
+  ``127.0.0.1:8005``.
+- ``/v1/rerank`` and ``/v2/rerank`` run a pinned quantized Jina ONNX model
+  in-process with CPUExecutionProvider only.
 - ``/v1/chat/completions``, ``/v1/completions``, and ``/v1/responses`` proxy to
   the configured remote/OpenAI-compatible generation server.
 - This FastAPI service listens on port 8004 by default.
 
 Required packages
 -----------------
-    pip install fastapi uvicorn httpx python-dotenv numpy onnxruntime-gpu tokenizers
+    pip install fastapi uvicorn httpx python-dotenv numpy onnxruntime tokenizers
 
 The embedding model is not loaded by Python. It must already be served by a separate
-llama-server process:
+Text Embeddings Inference process:
 
 - Embedding: http://127.0.0.1:8005
 
@@ -25,7 +25,7 @@ Important environment variables
     HOST=0.0.0.0
     PORT=8004
 
-    EMBEDDING_MODEL_ID=mradermacher/Qwen3-Embedding-0.6B-GGUF
+    EMBEDDING_MODEL_ID=Qwen/Qwen3-Embedding-0.6B
     EMBEDDING_MODEL_NAME=embed
     EMBEDDING_EXPECTED_DIMENSIONS=1024
     EMBEDDING_PREFIX=
@@ -39,15 +39,14 @@ Important environment variables
     LLAMA_SERVER_TIMEOUT_SECONDS=120
 
     RERANKER_ENABLED=true
-    RERANKER_MODEL_ID=mradermacher/Qwen3-Reranker-0.6B-GGUF
+    RERANKER_BACKEND=onnx
+    RERANKER_MODEL_ID=jinaai/jina-reranker-v1-turbo-en
     RERANKER_MODEL_NAME=rerank
-    RERANKER_SERVER_BASE_URL=http://127.0.0.1:8003
-    RERANKER_SERVER_RERANK_PATH=/v1/rerank
-    RERANKER_SERVER_HEALTH_PATH=/health
-    RERANKER_SERVER_MODEL_NAME=rerank
-    RERANKER_SERVER_API_KEY=
-    RERANKER_SERVER_TIMEOUT_SECONDS=120
+    RERANKER_ONNX_MODEL_FILE=onnx/model_quantized.onnx
+    RERANKER_ONNX_PROVIDER=CPUExecutionProvider
     RERANKER_PROXY_MAX_CONCURRENCY=1
+    RERANKER_PROXY_MAX_WAITERS=32
+    RERANKER_PROXY_ACQUIRE_TIMEOUT_SECONDS=90
 
     REMOTE_MODEL_BASE_URL=https://ai.garion.us/v1
     REMOTE_MODEL_API_KEY=dummy
@@ -58,9 +57,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import logging
 import os
 from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from typing import Any, List, Literal, Optional, Union
 
 import httpx
@@ -109,9 +110,10 @@ def _bearer_headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"}
 
 
-# Public embedding-model identity.
+# Public embedding-model identity. The API alias is intentionally distinct
+# from the immutable Hugging Face model identity reported by TEI.
 EMBEDDING_MODEL_ID = os.environ.get(
-    "EMBEDDING_MODEL_ID", "mradermacher/Qwen3-Embedding-0.6B-GGUF"
+    "EMBEDDING_MODEL_ID", "Qwen/Qwen3-Embedding-0.6B"
 )
 EMBEDDING_MODEL_NAME = os.environ.get("EMBEDDING_MODEL_NAME", "embed")
 EMBEDDING_EXPECTED_DIMENSIONS = int(
@@ -123,7 +125,8 @@ EMBEDDING_RENORMALIZE_TRUNCATED = _env_bool(
     "EMBEDDING_RENORMALIZE_TRUNCATED", True
 )
 
-# Native llama-server embedding backend.
+# TEI embedding backend. The LLAMA_SERVER_* variable names remain supported
+# for compatibility with existing deployments, but this endpoint is TEI.
 LLAMA_SERVER_BASE_URL = os.environ.get(
     "LLAMA_SERVER_BASE_URL", "http://127.0.0.1:8005"
 )
@@ -151,6 +154,7 @@ RERANKER_BACKEND = os.environ.get("RERANKER_BACKEND", "onnx").lower()
 RERANKER_ONNX_REPO_ID = os.environ.get(
     "RERANKER_ONNX_REPO_ID", "onnx-community/bge-reranker-v2-m3-ONNX"
 )
+RERANKER_ONNX_REVISION = os.environ.get("RERANKER_ONNX_REVISION") or None
 RERANKER_ONNX_MODEL_FILE = os.environ.get(
     "RERANKER_ONNX_MODEL_FILE", "onnx/model_quantized.onnx"
 )
@@ -158,6 +162,9 @@ RERANKER_ONNX_TOKENIZER_FILE = os.environ.get(
     "RERANKER_ONNX_TOKENIZER_FILE", "tokenizer.json"
 )
 RERANKER_ONNX_MAX_LENGTH = int(os.environ.get("RERANKER_ONNX_MAX_LENGTH", "8192"))
+RERANKER_ONNX_LOCAL_FILES_ONLY = _env_bool(
+    "RERANKER_ONNX_LOCAL_FILES_ONLY", False
+)
 
 RERANKER_ONNX_PROVIDER = os.environ.get(
     "RERANKER_ONNX_PROVIDER",
@@ -201,8 +208,26 @@ RERANKER_PROXY_MAX_CONCURRENCY = max(
         )
     ),
 )
+RERANKER_PROXY_MAX_WAITERS = max(
+    0, int(os.environ.get("RERANKER_PROXY_MAX_WAITERS", "8"))
+)
+RERANKER_PROXY_ACQUIRE_TIMEOUT_SECONDS = max(
+    0.1, float(os.environ.get("RERANKER_PROXY_ACQUIRE_TIMEOUT_SECONDS", "5"))
+)
+RERANKER_REQUEST_TIMEOUT_SECONDS = max(
+    1.0, float(os.environ.get("RERANKER_REQUEST_TIMEOUT_SECONDS", "60"))
+)
+RERANKER_BATCH_DOCUMENTS = max(
+    1, int(os.environ.get("RERANKER_BATCH_DOCUMENTS", "8"))
+)
 RERANKER_MAX_DOC_CHARS = int(os.environ.get("RERANKER_MAX_DOC_CHARS", "3000"))
 RERANKER_MAX_QUERY_CHARS = int(os.environ.get("RERANKER_MAX_QUERY_CHARS", "800"))
+
+# Optional inbound authentication. Loopback-only deployments intentionally do
+# not require a second API key, but an unauthenticated non-loopback bind is
+# rejected during startup.
+LOCAL_PROXY_API_KEY = os.environ.get("LOCAL_PROXY_API_KEY", "")
+LOCAL_PROXY_HOST = os.environ.get("HOST", "127.0.0.1")
 
 # Generation-model proxy.
 REMOTE_MODEL_BASE_URL = os.environ.get(
@@ -237,6 +262,8 @@ class OnnxRerankerEngine:
         threads: int = 8,
         provider: str = "CPUExecutionProvider",
         device_id: int = 0,
+        revision: Optional[str] = None,
+        local_files_only: bool = False,
     ) -> None:
         self.repo_id = repo_id
         self.model_file = model_file
@@ -245,6 +272,8 @@ class OnnxRerankerEngine:
         self.threads = threads
         self.provider = provider
         self.device_id = device_id
+        self.revision = revision
+        self.local_files_only = local_files_only
         self.session = None
         self.tokenizer = None
         self.loaded = False
@@ -259,8 +288,13 @@ class OnnxRerankerEngine:
         if self.provider not in available_providers:
             raise RuntimeError(f"Configured provider '{self.provider}' is not available. Available: {available_providers}")
 
-        tok_path = hf_hub_download(repo_id=self.repo_id, filename=self.tokenizer_file)
-        model_path = hf_hub_download(repo_id=self.repo_id, filename=self.model_file)
+        download_args = {
+            "repo_id": self.repo_id,
+            "revision": self.revision,
+            "local_files_only": self.local_files_only,
+        }
+        tok_path = hf_hub_download(filename=self.tokenizer_file, **download_args)
+        model_path = hf_hub_download(filename=self.model_file, **download_args)
 
         tokenizer = Tokenizer.from_file(tok_path)
         tokenizer.enable_truncation(max_length=self.max_length)
@@ -272,10 +306,10 @@ class OnnxRerankerEngine:
             os.environ["OMP_NUM_THREADS"] = str(self.threads)
             os.environ["MKL_NUM_THREADS"] = str(self.threads)
             sess_opts.intra_op_num_threads = self.threads
-            sess_opts.inter_op_num_threads = 4
-            sess_opts.execution_mode = ort.ExecutionMode.ORT_PARALLEL
+            sess_opts.inter_op_num_threads = 1
+            sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "1")
+            sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
             providers = ["CPUExecutionProvider"]
         elif self.provider == "CUDAExecutionProvider":
             providers = [
@@ -294,8 +328,10 @@ class OnnxRerankerEngine:
         )
         
         active_providers = session.get_providers()
-        if self.provider not in active_providers:
-            raise RuntimeError(f"Requested provider '{self.provider}' is not in active providers: {active_providers}")
+        if active_providers != [self.provider]:
+            raise RuntimeError(
+                f"Expected only provider '{self.provider}', active providers: {active_providers}"
+            )
 
         self.tokenizer = tokenizer
         self.session = session
@@ -356,11 +392,97 @@ class OnnxRerankerEngine:
 # Runtime state and lifespan
 # -----------------------------------------------------------------------------
 
-reranker_semaphore = asyncio.Semaphore(RERANKER_PROXY_MAX_CONCURRENCY)
+class RerankerAdmission:
+    """Bound active reranks and queued callers before they reach the backend."""
+
+    def __init__(self, concurrency: int, max_waiters: int, acquire_timeout: float):
+        self.concurrency = concurrency
+        self.max_waiters = max_waiters
+        self.acquire_timeout = acquire_timeout
+        self._semaphore = asyncio.Semaphore(concurrency)
+        self._lock = asyncio.Lock()
+        self.active = 0
+        self.waiting = 0
+        self.rejected = 0
+        self.timed_out = 0
+
+    @asynccontextmanager
+    async def slot(self):
+        async with self._lock:
+            if self.active >= self.concurrency and self.waiting >= self.max_waiters:
+                self.rejected += 1
+                raise HTTPException(
+                    status_code=429,
+                    detail="Reranker is at capacity; retry later",
+                    headers={"Retry-After": "2"},
+                )
+            self.waiting += 1
+
+        acquired = False
+        try:
+            try:
+                await asyncio.wait_for(
+                    self._semaphore.acquire(), timeout=self.acquire_timeout
+                )
+                acquired = True
+            except TimeoutError as exc:
+                async with self._lock:
+                    self.timed_out += 1
+                raise HTTPException(
+                    status_code=429,
+                    detail="Timed out waiting for reranker capacity",
+                    headers={"Retry-After": "2"},
+                ) from exc
+            finally:
+                async with self._lock:
+                    self.waiting -= 1
+
+            async with self._lock:
+                self.active += 1
+            yield
+        finally:
+            if acquired:
+                async with self._lock:
+                    self.active -= 1
+                self._semaphore.release()
+
+    def snapshot(self) -> dict[str, int | float]:
+        return {
+            "active": self.active,
+            "waiting": self.waiting,
+            "rejected": self.rejected,
+            "timed_out": self.timed_out,
+            "max_concurrency": self.concurrency,
+            "max_waiters": self.max_waiters,
+            "acquire_timeout_seconds": self.acquire_timeout,
+            "request_timeout_seconds": RERANKER_REQUEST_TIMEOUT_SECONDS,
+            "batch_documents": RERANKER_BATCH_DOCUMENTS,
+        }
+
+
+reranker_admission = RerankerAdmission(
+    RERANKER_PROXY_MAX_CONCURRENCY,
+    RERANKER_PROXY_MAX_WAITERS,
+    RERANKER_PROXY_ACQUIRE_TIMEOUT_SECONDS,
+)
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not LOCAL_PROXY_API_KEY and not _is_loopback_host(LOCAL_PROXY_HOST):
+        raise RuntimeError(
+            "Refusing unauthenticated non-loopback bind; set HOST=127.0.0.1 "
+            "or configure LOCAL_PROXY_API_KEY"
+        )
     limits = httpx.Limits(
         max_connections=HTTP_MAX_CONNECTIONS,
         max_keepalive_connections=HTTP_MAX_KEEPALIVE_CONNECTIONS,
@@ -370,34 +492,33 @@ async def lifespan(app: FastAPI):
 
     try:
         embedding_health = await _get_embedding_health(app.state.http)
-        if embedding_health["healthy"]:
-            logger.info(
-                "llama-server embedding backend ready at %s",
-                LLAMA_SERVER_BASE_URL,
+        if not embedding_health["healthy"]:
+            raise RuntimeError(
+                "TEI embedding backend is not ready: "
+                f"{embedding_health.get('detail')}"
             )
-        else:
-            logger.warning(
-                "llama-server embedding backend is not ready: %s",
-                embedding_health.get("detail"),
-            )
+        logger.info("TEI embedding backend ready at %s", LLAMA_SERVER_BASE_URL)
 
         if RERANKER_ENABLED:
             if RERANKER_BACKEND == "onnx":
-                try:
-                    engine = OnnxRerankerEngine(
-                        repo_id=RERANKER_ONNX_REPO_ID,
-                        model_file=RERANKER_ONNX_MODEL_FILE,
-                        tokenizer_file=RERANKER_ONNX_TOKENIZER_FILE,
-                        max_length=RERANKER_ONNX_MAX_LENGTH,
-                        threads=RERANKER_CPU_THREADS,
-                        provider=RERANKER_ONNX_PROVIDER,
-                        device_id=RERANKER_ONNX_DEVICE_ID,
+                if RERANKER_ONNX_PROVIDER != "CPUExecutionProvider":
+                    raise RuntimeError(
+                        "The in-process ONNX reranker is CPU-only; set "
+                        "RERANKER_ONNX_PROVIDER=CPUExecutionProvider"
                     )
-                    engine.load()
-                    app.state.reranker = engine
-                except Exception as exc:
-                    logger.exception("Failed to load in-process ONNX reranker: %s", exc)
-                    app.state.reranker = None
+                engine = OnnxRerankerEngine(
+                    repo_id=RERANKER_ONNX_REPO_ID,
+                    model_file=RERANKER_ONNX_MODEL_FILE,
+                    tokenizer_file=RERANKER_ONNX_TOKENIZER_FILE,
+                    max_length=RERANKER_ONNX_MAX_LENGTH,
+                    threads=RERANKER_CPU_THREADS,
+                    provider=RERANKER_ONNX_PROVIDER,
+                    device_id=RERANKER_ONNX_DEVICE_ID,
+                    revision=RERANKER_ONNX_REVISION,
+                    local_files_only=RERANKER_ONNX_LOCAL_FILES_ONLY,
+                )
+                engine.load()
+                app.state.reranker = engine
             else:
                 reranker_health = await _get_reranker_health(app.state.http, app)
                 if reranker_health["healthy"]:
@@ -413,7 +534,9 @@ async def lifespan(app: FastAPI):
         else:
             logger.info("Reranker disabled by RERANKER_ENABLED=false")
     except Exception:
-        logger.exception("Initial backend health checks failed")
+        logger.exception("Required backend initialization failed")
+        await app.state.http.aclose()
+        raise
 
     try:
         yield
@@ -422,10 +545,20 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Local CUDA Embedding + CUDA Rerank + Generation Proxy",
+    title="Local TEI Embedding + CPU ONNX Rerank + Generation Proxy",
     version="3.0.0",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def require_local_proxy_auth(request: Request, call_next):
+    if LOCAL_PROXY_API_KEY and request.url.path not in {"/", "/health", "/v1/health"}:
+        supplied = request.headers.get("authorization", "")
+        expected = f"Bearer {LOCAL_PROXY_API_KEY}"
+        if not hmac.compare_digest(supplied, expected):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    return await call_next(request)
 
 
 # -----------------------------------------------------------------------------
@@ -596,7 +729,7 @@ def _transform_embedding_response(
 ) -> dict[str, Any]:
     raw_data = upstream_payload.get("data")
     if not isinstance(raw_data, list):
-        raise RuntimeError("llama-server response has no valid 'data' list")
+        raise RuntimeError("TEI response has no valid 'data' list")
 
     transformed: list[dict[str, Any]] = []
     observed_dimensions: Optional[int] = None
@@ -608,7 +741,7 @@ def _transform_embedding_response(
         raw_vector = item.get("embedding")
         if not isinstance(raw_vector, list):
             raise RuntimeError(
-                f"llama-server returned a non-float embedding at position {position}"
+                f"TEI returned a non-float embedding at position {position}"
             )
 
         vector = np.asarray(raw_vector, dtype=np.float32)
@@ -620,16 +753,16 @@ def _transform_embedding_response(
         if observed_dimensions is None:
             observed_dimensions = int(vector.size)
         elif vector.size != observed_dimensions:
-            raise RuntimeError("llama-server returned inconsistent embedding dimensions")
+            raise RuntimeError("TEI returned inconsistent embedding dimensions")
 
         if (
             EMBEDDING_EXPECTED_DIMENSIONS > 0
             and vector.size != EMBEDDING_EXPECTED_DIMENSIONS
         ):
             raise RuntimeError(
-                "Unexpected embedding dimension from llama-server: "
+                "Unexpected embedding dimension from TEI: "
                 f"expected={EMBEDDING_EXPECTED_DIMENSIONS}, actual={vector.size}. "
-                "Verify that Qwen3-Embedding-0.6B and --pooling last are active."
+                "Verify that Qwen3-Embedding-0.6B and last-token pooling are active."
             )
 
         if dimensions is not None:
@@ -681,7 +814,7 @@ async def create_embeddings(request: OpenAIEmbeddingRequest):
     upstream_payload = {
         "model": LLAMA_SERVER_MODEL_NAME,
         "input": prepared_input,
-        # llama-server returns float embeddings by default. We intentionally
+        # TEI returns float embeddings by default. We intentionally
         # omit optional client-only fields such as ``dimensions`` and
         # ``encoding_format`` and implement them in this compatibility layer.
     }
@@ -703,15 +836,15 @@ async def create_embeddings(request: OpenAIEmbeddingRequest):
             timeout=LLAMA_SERVER_TIMEOUT_SECONDS,
         )
     except httpx.RequestError as exc:
-        logger.error("llama-server embedding request failed: %s", exc)
+        logger.error("TEI embedding request failed: %s", exc)
         raise HTTPException(
             status_code=503,
-            detail=f"llama-server embedding backend unavailable: {exc}",
+            detail=f"TEI embedding backend unavailable: {exc}",
         ) from exc
 
     if upstream.status_code >= 400:
         logger.warning(
-            "llama-server embedding request returned status=%d body=%s",
+            "TEI embedding request returned status=%d body=%s",
             upstream.status_code,
             upstream.text[:1000],
         )
@@ -725,7 +858,7 @@ async def create_embeddings(request: OpenAIEmbeddingRequest):
     try:
         payload = upstream.json()
         if not isinstance(payload, dict):
-            raise RuntimeError("llama-server returned a non-object JSON response")
+            raise RuntimeError("TEI returned a non-object JSON response")
         transformed = _transform_embedding_response(
             payload,
             requested_model=request.model or EMBEDDING_MODEL_NAME,
@@ -735,10 +868,10 @@ async def create_embeddings(request: OpenAIEmbeddingRequest):
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Invalid response from llama-server embedding backend")
+        logger.exception("Invalid response from TEI embedding backend")
         raise HTTPException(
             status_code=502,
-            detail=f"Invalid llama-server embedding response: {exc}",
+            detail=f"Invalid TEI embedding response: {exc}",
         ) from exc
 
     return JSONResponse(content=transformed)
@@ -858,8 +991,9 @@ async def _run_rerank(request: CohereRerankRequest) -> Response:
                 detail="In-process ONNX reranker engine is not ready",
             )
         try:
-            async with reranker_semaphore:
-                probs = await asyncio.to_thread(engine.compute, query, documents)
+            async with reranker_admission.slot():
+                async with asyncio.timeout(RERANKER_REQUEST_TIMEOUT_SECONDS):
+                    probs = await asyncio.to_thread(engine.compute, query, documents)
             results = [
                 {"index": idx, "relevance_score": float(prob)}
                 for idx, prob in enumerate(probs)
@@ -867,6 +1001,11 @@ async def _run_rerank(request: CohereRerankRequest) -> Response:
             results.sort(key=lambda item: item["relevance_score"], reverse=True)
             limit = len(results) if request.top_n is None else min(request.top_n, len(results))
             return JSONResponse(content={"results": results[:limit]})
+        except HTTPException:
+            raise
+        except TimeoutError as exc:
+            logger.warning("ONNX reranker request exceeded total deadline")
+            raise HTTPException(status_code=504, detail="Reranker request timed out") from exc
         except Exception as exc:
             logger.exception("In-process ONNX reranker computation failed")
             raise HTTPException(
@@ -874,61 +1013,67 @@ async def _run_rerank(request: CohereRerankRequest) -> Response:
                 detail=f"ONNX reranker error: {exc}",
             ) from exc
 
-    # Native llama-server fallback
-    upstream_payload: dict[str, Any] = {
-        "model": RERANKER_SERVER_MODEL_NAME,
-        "query": query,
-        "documents": documents,
-    }
-    if request.top_n is not None:
-        upstream_payload["top_n"] = request.top_n
-
+    # Native llama-server fallback. Small sequential batches keep llama.cpp's
+    # finite slot queue bounded and make cancellation effective between calls.
     client: httpx.AsyncClient = app.state.http
     target_url = _join_url(
         RERANKER_SERVER_BASE_URL,
         RERANKER_SERVER_RERANK_PATH,
     )
 
-    async with reranker_semaphore:
-        try:
-            upstream = await client.post(
-                target_url,
-                json=upstream_payload,
-                headers={
-                    "Content-Type": "application/json",
-                    **_bearer_headers(RERANKER_SERVER_API_KEY),
-                },
-                timeout=RERANKER_SERVER_TIMEOUT_SECONDS,
-            )
-        except httpx.RequestError as exc:
-            logger.error("llama-server reranker request failed: %s", exc)
-            raise HTTPException(
-                status_code=503,
-                detail=f"llama-server reranker backend unavailable: {exc}",
-            ) from exc
-
-    if upstream.status_code >= 400:
-        logger.warning(
-            "llama-server reranker request returned status=%d body=%s",
-            upstream.status_code,
-            upstream.text[:1000],
-        )
-        return Response(
-            content=upstream.content,
-            status_code=upstream.status_code,
-            headers=_forward_response_headers(upstream),
-            media_type=upstream.headers.get("content-type", "application/json"),
-        )
-
     try:
-        payload = upstream.json()
-        if not isinstance(payload, dict):
-            raise RuntimeError("llama-server returned a non-object JSON response")
-        normalized = _normalize_reranker_response(
-            payload,
-            document_count=len(request.documents),
-            top_n=request.top_n,
-        )
+        combined: list[dict[str, int | float]] = []
+        async with reranker_admission.slot():
+            async with asyncio.timeout(RERANKER_REQUEST_TIMEOUT_SECONDS):
+                for offset in range(0, len(documents), RERANKER_BATCH_DOCUMENTS):
+                    batch = documents[offset : offset + RERANKER_BATCH_DOCUMENTS]
+                    upstream = await client.post(
+                        target_url,
+                        json={
+                            "model": RERANKER_SERVER_MODEL_NAME,
+                            "query": query,
+                            "documents": batch,
+                        },
+                        headers={
+                            "Content-Type": "application/json",
+                            **_bearer_headers(RERANKER_SERVER_API_KEY),
+                        },
+                        timeout=RERANKER_SERVER_TIMEOUT_SECONDS,
+                    )
+                    if upstream.status_code >= 400:
+                        raise HTTPException(
+                            status_code=upstream.status_code,
+                            detail=upstream.text[:1000],
+                        )
+                    payload = upstream.json()
+                    if not isinstance(payload, dict):
+                        raise RuntimeError(
+                            "llama-server returned a non-object JSON response"
+                        )
+                    normalized_batch = _normalize_reranker_response(
+                        payload, document_count=len(batch), top_n=None
+                    )["results"]
+                    combined.extend(
+                        {
+                            "index": int(item["index"]) + offset,
+                            "relevance_score": float(item["relevance_score"]),
+                        }
+                        for item in normalized_batch
+                    )
+        combined.sort(key=lambda item: float(item["relevance_score"]), reverse=True)
+        limit = len(combined) if request.top_n is None else min(request.top_n, len(combined))
+        normalized = {"results": combined[:limit]}
+    except HTTPException:
+        raise
+    except TimeoutError as exc:
+        logger.warning("Reranker request exceeded total deadline")
+        raise HTTPException(status_code=504, detail="Reranker request timed out") from exc
+    except httpx.RequestError as exc:
+        logger.error("llama-server reranker request failed: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail=f"llama-server reranker backend unavailable: {exc}",
+        ) from exc
     except Exception as exc:
         logger.exception("Invalid response from llama-server reranker backend")
         raise HTTPException(
@@ -1066,7 +1211,7 @@ async def list_models(request: Request):
             "id": EMBEDDING_MODEL_NAME,
             "object": "model",
             "created": 0,
-            "owned_by": "local-llama-server",
+            "owned_by": "local-tei",
             "root": EMBEDDING_MODEL_ID,
         }
     ]
@@ -1156,13 +1301,16 @@ async def health_check(request: Request):
         status_code=http_status,
         content={
             "status": overall_status,
-            "embedding_backend": "llama-server",
+            "embedding_backend": "tei",
             "embedding_model_loaded": bool(embedding_health["healthy"]),
             "embedding_model_id": EMBEDDING_MODEL_ID,
             "embedding_model_name": EMBEDDING_MODEL_NAME,
             "embedding_expected_dimensions": EMBEDDING_EXPECTED_DIMENSIONS,
+            "embedding_server_base_url": LLAMA_SERVER_BASE_URL,
+            "embedding_server_model_name": LLAMA_SERVER_MODEL_NAME,
             "llama_server_base_url": LLAMA_SERVER_BASE_URL,
             "llama_server_model_name": LLAMA_SERVER_MODEL_NAME,
+            "embedding_server": embedding_health,
             "llama_server": embedding_health,
             "reranker_backend": backend_type,
             "reranker_enabled": RERANKER_ENABLED,
@@ -1176,6 +1324,8 @@ async def health_check(request: Request):
                 RERANKER_MODEL_NAME if RERANKER_BACKEND == "onnx" else (RERANKER_SERVER_MODEL_NAME if RERANKER_ENABLED else None)
             ),
             "reranker_server": reranker_health,
+            "reranker_admission": reranker_admission.snapshot(),
+            "inbound_auth_enabled": bool(LOCAL_PROXY_API_KEY),
             "generation_backend": REMOTE_MODEL_BASE_URL,
             "generation_model_name": REMOTE_MODEL_NAME,
         },
@@ -1185,7 +1335,7 @@ async def health_check(request: Request):
 @app.get("/")
 async def root():
     return {
-        "service": "local CUDA embedding/rerank/generation proxy",
+        "service": "local TEI embedding/CPU ONNX rerank/generation proxy",
         "status_endpoint": "/health",
         "embedding_endpoint": "/v1/embeddings",
         "rerank_endpoints": ["/v1/rerank", "/v2/rerank"],

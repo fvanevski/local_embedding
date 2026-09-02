@@ -1,17 +1,53 @@
 [Unit]
-Description=Local text embedding and re-ranking – Gunicorn-wrapped Uvicorn server
-After=network.target
+Description=TEI embedding and CPU ONNX reranking proxy
+Wants=network-online.target
+After=network-online.target
 
 [Service]
+Type=simple
 WorkingDirectory=/path/to/working/directory/local_embedding
 
-ExecStart=/path/to/working/directory/local_embedding/.venv/bin/gunicorn local_embedding:app --workers 1 --worker-class uvicorn.workers.UvicornWorker --timeout 300 -b 127.0.0.1:8004
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=16
+Environment=MKL_NUM_THREADS=16
+Environment=CUDA_VISIBLE_DEVICES=-1
+Environment=HF_HUB_OFFLINE=1
+EnvironmentFile=/path/to/working/directory/local_embedding/.env
+
+ExecStart=/path/to/working/directory/local_embedding/.venv/bin/uvicorn \
+    local_embedding:app \
+    --host 127.0.0.1 \
+    --port 8004 \
+    --workers 1 \
+    --lifespan on \
+    --loop auto \
+    --http auto \
+    --timeout-keep-alive 5 \
+    --timeout-graceful-shutdown 30 \
+    --log-level info
 
 Restart=on-failure
-RestartSec=5s
-Environment=PYTHONUNBUFFERED=1
-EnvironmentFile=/path/to/working/directory/local_embedding/.env
-LogLevelMax=7
+RestartSec=5
+TimeoutStartSec=30
+TimeoutStopSec=45
+KillSignal=SIGTERM
+LimitNOFILE=65536
+
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+StandardOutput=journal
+StandardError=journal
 SyslogIdentifier=local_embedding
 
 [Install]

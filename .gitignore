@@ -206,5 +206,4 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-# uv
-uv.lock
+# uv application lockfile is committed for reproducible service deployments.
