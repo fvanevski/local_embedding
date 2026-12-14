@@ -60,6 +60,8 @@ import base64
 import hmac
 import logging
 import os
+import threading
+import time
 from contextlib import asynccontextmanager
 from ipaddress import ip_address
 from typing import Any, List, Literal, Optional, Union
@@ -220,6 +222,8 @@ RERANKER_REQUEST_TIMEOUT_SECONDS = max(
 RERANKER_BATCH_DOCUMENTS = max(
     1, int(os.environ.get("RERANKER_BATCH_DOCUMENTS", "8"))
 )
+RERANKER_MAX_DOCUMENTS = max(1, int(os.environ.get("RERANKER_MAX_DOCUMENTS", "512")))
+RERANKER_ONNX_CPU_MEM_ARENA = _env_bool("RERANKER_ONNX_CPU_MEM_ARENA", True)
 RERANKER_MAX_DOC_CHARS = int(os.environ.get("RERANKER_MAX_DOC_CHARS", "3000"))
 RERANKER_MAX_QUERY_CHARS = int(os.environ.get("RERANKER_MAX_QUERY_CHARS", "800"))
 
@@ -305,6 +309,7 @@ class OnnxRerankerEngine:
         if self.provider == "CPUExecutionProvider":
             os.environ["OMP_NUM_THREADS"] = str(self.threads)
             os.environ["MKL_NUM_THREADS"] = str(self.threads)
+            sess_opts.enable_cpu_mem_arena = RERANKER_ONNX_CPU_MEM_ARENA
             sess_opts.intra_op_num_threads = self.threads
             sess_opts.inter_op_num_threads = 1
             sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
@@ -375,9 +380,11 @@ class OnnxRerankerEngine:
             if i_name not in inputs:
                 raise RuntimeError(f"Unsupported graph input required by ONNX model: {i_name}")
 
-        outputs = self.session.run(
-            None,
-            inputs,
+        started = time.monotonic()
+        outputs = self.session.run(None, inputs)
+        logger.debug(
+            "ONNX batch documents=%d padded_tokens=%d inference_seconds=%.3f",
+            input_ids.shape[0], input_ids.shape[1], time.monotonic() - started,
         )
         logits = outputs[0].squeeze(-1)
         if logits.ndim == 0:
@@ -386,6 +393,21 @@ class OnnxRerankerEngine:
         # Sigmoid normalization into [0.0, 1.0]
         probs = 1.0 / (1.0 + np.exp(-logits))
         return probs.tolist()
+
+    def compute_batched(
+        self, query: str, documents: list[str], stop: threading.Event
+    ) -> list[float]:
+        """Bound each native call; abandon remaining batches after caller exit."""
+        scores: list[float] = []
+        for offset in range(0, len(documents), RERANKER_BATCH_DOCUMENTS):
+            if stop.is_set():
+                break
+            batch = documents[offset : offset + RERANKER_BATCH_DOCUMENTS]
+            values = self.compute(query, batch)
+            if len(values) != len(batch) or not all(np.isfinite(v) for v in values):
+                raise RuntimeError("ONNX reranker returned invalid batch scores")
+            scores.extend(values)
+        return scores
 
 
 # -----------------------------------------------------------------------------
@@ -399,8 +421,7 @@ class RerankerAdmission:
         self.concurrency = concurrency
         self.max_waiters = max_waiters
         self.acquire_timeout = acquire_timeout
-        self._semaphore = asyncio.Semaphore(concurrency)
-        self._lock = asyncio.Lock()
+        self._condition = asyncio.Condition()
         self.active = 0
         self.waiting = 0
         self.rejected = 0
@@ -408,43 +429,40 @@ class RerankerAdmission:
 
     @asynccontextmanager
     async def slot(self):
-        async with self._lock:
-            if self.active >= self.concurrency and self.waiting >= self.max_waiters:
-                self.rejected += 1
-                raise HTTPException(
-                    status_code=429,
-                    detail="Reranker is at capacity; retry later",
-                    headers={"Retry-After": "2"},
-                )
-            self.waiting += 1
-
-        acquired = False
-        try:
-            try:
-                await asyncio.wait_for(
-                    self._semaphore.acquire(), timeout=self.acquire_timeout
-                )
-                acquired = True
-            except TimeoutError as exc:
-                async with self._lock:
+        # Reserve active capacity atomically with the queue decision. A burst
+        # cannot slip through the waiter limit before active is incremented.
+        async with self._condition:
+            if self.active >= self.concurrency:
+                if self.waiting >= self.max_waiters:
+                    self.rejected += 1
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Reranker is at capacity; retry later",
+                        headers={"Retry-After": "2"},
+                    )
+                self.waiting += 1
+                try:
+                    async with asyncio.timeout(self.acquire_timeout):
+                        await self._condition.wait_for(
+                            lambda: self.active < self.concurrency
+                        )
+                except TimeoutError as exc:
                     self.timed_out += 1
-                raise HTTPException(
-                    status_code=429,
-                    detail="Timed out waiting for reranker capacity",
-                    headers={"Retry-After": "2"},
-                ) from exc
-            finally:
-                async with self._lock:
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Timed out waiting for reranker capacity",
+                        headers={"Retry-After": "2"},
+                    ) from exc
+                finally:
                     self.waiting -= 1
+            self.active += 1
 
-            async with self._lock:
-                self.active += 1
+        try:
             yield
         finally:
-            if acquired:
-                async with self._lock:
-                    self.active -= 1
-                self._semaphore.release()
+            async with self._condition:
+                self.active -= 1
+                self._condition.notify_all()
 
     def snapshot(self) -> dict[str, int | float]:
         return {
@@ -457,6 +475,7 @@ class RerankerAdmission:
             "acquire_timeout_seconds": self.acquire_timeout,
             "request_timeout_seconds": RERANKER_REQUEST_TIMEOUT_SECONDS,
             "batch_documents": RERANKER_BATCH_DOCUMENTS,
+            "max_documents": RERANKER_MAX_DOCUMENTS,
         }
 
 
@@ -465,6 +484,64 @@ reranker_admission = RerankerAdmission(
     RERANKER_PROXY_MAX_WAITERS,
     RERANKER_PROXY_ACQUIRE_TIMEOUT_SECONDS,
 )
+
+
+# Keep strong references to work that outlives the HTTP request. The task,
+# not the HTTP handler, owns the admission lease until native execution ends.
+_onnx_jobs: set[asyncio.Task] = set()
+
+
+def _forget_onnx_job(task: asyncio.Task) -> None:
+    _onnx_jobs.discard(task)
+    if not task.cancelled():
+        # Retrieve exceptions even if the original caller has gone away.
+        task.exception()
+
+
+async def _run_onnx_with_deadline(
+    engine: OnnxRerankerEngine, query: str, documents: list[str]
+) -> list[float]:
+    admitted = asyncio.Event()
+    stop = threading.Event()
+
+    async def own_execution() -> list[float]:
+        async with reranker_admission.slot():
+            admitted.set()
+            started = time.monotonic()
+            try:
+                return await asyncio.to_thread(
+                    engine.compute_batched, query, documents, stop
+                )
+            finally:
+                logger.info(
+                    "ONNX rerank documents=%d batch_limit=%d seconds=%.3f caller_left=%s",
+                    len(documents), RERANKER_BATCH_DOCUMENTS,
+                    time.monotonic() - started, stop.is_set(),
+                )
+
+    job = asyncio.create_task(own_execution())
+    _onnx_jobs.add(job)
+    job.add_done_callback(_forget_onnx_job)
+    admission_wait = asyncio.create_task(admitted.wait())
+    try:
+        # Preserve the separate queue acquisition budget and execution budget.
+        await asyncio.wait(
+            {job, admission_wait}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if not admitted.is_set():
+            return job.result()  # Admission rejected or timed out.
+        async with asyncio.timeout(RERANKER_REQUEST_TIMEOUT_SECONDS):
+            return await asyncio.shield(job)
+    finally:
+        admission_wait.cancel()
+        if not job.done():
+            if admitted.is_set():
+                # Do not cancel native work or release its lease. Stop only
+                # subsequent batches; the current native call must finish.
+                stop.set()
+            else:
+                # No native work was submitted. Remove the queued caller.
+                job.cancel()
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -541,6 +618,10 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        # The HTTP server may have cancelled its request handlers, but their
+        # admitted native work still owns capacity. Drain before teardown.
+        if _onnx_jobs:
+            await asyncio.gather(*tuple(_onnx_jobs), return_exceptions=True)
         await app.state.http.aclose()
 
 
@@ -971,6 +1052,11 @@ async def _run_rerank(request: CohereRerankRequest) -> Response:
         raise HTTPException(status_code=503, detail="Reranker proxy is disabled")
     if not request.documents or request.top_n == 0:
         return JSONResponse(content={"results": []})
+    if len(request.documents) > RERANKER_MAX_DOCUMENTS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Reranker accepts at most {RERANKER_MAX_DOCUMENTS} documents",
+        )
 
     query = (
         request.query[:RERANKER_MAX_QUERY_CHARS]
@@ -991,9 +1077,7 @@ async def _run_rerank(request: CohereRerankRequest) -> Response:
                 detail="In-process ONNX reranker engine is not ready",
             )
         try:
-            async with reranker_admission.slot():
-                async with asyncio.timeout(RERANKER_REQUEST_TIMEOUT_SECONDS):
-                    probs = await asyncio.to_thread(engine.compute, query, documents)
+            probs = await _run_onnx_with_deadline(engine, query, documents)
             results = [
                 {"index": idx, "relevance_score": float(prob)}
                 for idx, prob in enumerate(probs)
@@ -1194,6 +1278,7 @@ async def _get_reranker_health(
             "reranker_backend": backend_str,
             "reranker_provider": provider,
             "reranker_active_providers": active_providers,
+            "cpu_mem_arena": RERANKER_ONNX_CPU_MEM_ARENA,
         }
     return await _get_backend_health(
         client,
